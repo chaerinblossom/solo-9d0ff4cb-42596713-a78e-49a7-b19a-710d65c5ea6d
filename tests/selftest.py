@@ -157,6 +157,199 @@ def wait_http(url: str, node: Node, timeout: float = 20.0) -> bool:
 
 
 # --------------------------------------------------------------------------
+# lease tests
+# --------------------------------------------------------------------------
+
+def lease_notify(name: str, ip: str, revision: int, expires_at) -> tuple:
+    return http("POST", f"{MASTER}/leases/notify", {
+        "name": name, "ip": ip, "revision": revision, "expires_at": expires_at,
+    })
+
+
+def lease_entries() -> dict:
+    st, body = http("GET", f"{MASTER}/leases")
+    return {l["name"]: l for l in body.get("leases", [])}
+
+
+def master_serial() -> int:
+    st, body = http("GET", f"{MASTER}/zone/serial")
+    return body.get("serial")
+
+
+def master_record(name: str):
+    st, body = http("GET", f"{MASTER}/records")
+    return next((r for r in body.get("records", []) if r["name"] == name), None)
+
+
+def run_lease_checks(master: "Node") -> None:
+    print("\n== 11. lease notification registers a name ==")
+    serial0 = master_serial()
+    future = time.time() + 3600
+    st, body = lease_notify("scope1.lab.test", "10.20.0.11", 1, future)
+    check("lease v1 accepted and published", st == 200 and body.get("accepted") is True
+          and body.get("published") is True and body.get("serial") == serial0 + 1,
+          f"got {st} {body}")
+    serial1 = body.get("serial")
+    rec = master_record("scope1.lab.test")
+    check("lease record stored as lease-owned", rec is not None and rec["ip"] == "10.20.0.11"
+          and rec["source"] == "lease", json.dumps(rec))
+    st, body = http("POST", f"{SLAVE}/sync", {})
+    check("slave syncs lease version", st == 200 and body.get("serial") == serial1, f"got {st} {body}")
+    r = dns_query("scope1.lab.test", dnsproto.QTYPE_A, SLAVE_DNS_PORT)
+    check("DNS answers lease name", r["rcode"] == 0 and any(a["value"] == "10.20.0.11" for a in r["answers"]),
+          json.dumps(r))
+
+    print("\n== 12. duplicate / stale / expired notifications do nothing ==")
+    st, body = lease_notify("scope1.lab.test", "10.20.0.11", 1, future + 100)
+    check("duplicate revision ignored", st == 200 and body.get("accepted") is False
+          and body.get("reason") == "duplicate", f"got {st} {body}")
+    st, body = lease_notify("scope1.lab.test", "10.99.9.9", 0, future + 100)
+    check("lower revision ignored", st == 200 and body.get("accepted") is False
+          and body.get("reason") == "stale", f"got {st} {body}")
+    check("ignored notifications did not publish", master_serial() == serial1
+          and master_record("scope1.lab.test")["ip"] == "10.20.0.11")
+    st, body = lease_notify("scope2.lab.test", "10.20.0.12", 1, time.time() - 5)
+    check("already-expired notification ignored", st == 200 and body.get("accepted") is False
+          and body.get("reason") == "expired", f"got {st} {body}")
+    check("expired notification created no record", master_record("scope2.lab.test") is None
+          and master_serial() == serial1)
+
+    print("\n== 13. renewal only moves expiry when the record is unchanged ==")
+    st, body = lease_notify("scope1.lab.test", "10.20.0.11", 2, future + 600)
+    check("renewal accepted, no publish", st == 200 and body.get("accepted") is True
+          and body.get("action") == "renewed" and body.get("published") is False
+          and master_serial() == serial1, f"got {st} {body}")
+    st, body = lease_notify("scope1.lab.test", "10.20.0.99", 3, future + 900)
+    check("address change publishes", st == 200 and body.get("action") == "updated"
+          and body.get("published") is True and body.get("serial") == serial1 + 1, f"got {st} {body}")
+    check("record shows the new address", master_record("scope1.lab.test")["ip"] == "10.20.0.99")
+
+    print("\n== 14. cleanup removes only still-expired lease records ==")
+    st, b1 = lease_notify("short1.lab.test", "10.20.1.1", 1, time.time() + 3600)
+    short1_serial = b1.get("serial")
+    st, b2 = lease_notify("short2.lab.test", "10.20.2.2", 1, time.time() + 1.0)
+    check("two short leases registered", st == 200 and b2.get("serial") == short1_serial + 1)
+    # short2 has expired; short1 is renewed before cleanup runs.
+    time.sleep(1.1)
+    st, body = lease_notify("short1.lab.test", "10.20.1.1", 2, time.time() + 3600)
+    check("interleaved renewal accepted", st == 200 and body.get("accepted") is True, f"got {st} {body}")
+    st, body = http("POST", f"{MASTER}/leases/cleanup")
+    check("cleanup removes only the still-expired lease", st == 200
+          and body.get("removed") == ["short2.lab.test"] and body.get("published") is True,
+          f"got {st} {body}")
+    check("renewed lease survives cleanup", master_record("short1.lab.test") is not None)
+    check("expired lease record is gone", master_record("short2.lab.test") is None)
+    st, body = http("POST", f"{MASTER}/leases/cleanup")
+    check("second cleanup is a no-op", st == 200 and body.get("removed") == []
+          and body.get("published") is False, f"got {st} {body}")
+    st, body = http("POST", f"{SLAVE}/sync", {})
+    r = dns_query("short1.lab.test", dnsproto.QTYPE_A, SLAVE_DNS_PORT)
+    check("slave answers surviving lease", any(a["value"] == "10.20.1.1" for a in r["answers"]), json.dumps(r))
+    r = dns_query("short2.lab.test", dnsproto.QTYPE_A, SLAVE_DNS_PORT)
+    check("slave says NXDOMAIN for cleaned lease", r["rcode"] == dnsproto.RCODE_NXDOMAIN, json.dumps(r))
+
+    print("\n== 15. manual writes win over lease notifications ==")
+    st, body = http("PUT", f"{MASTER}/records/scanner.lab.test", {"ip": "10.30.0.5", "ttl": 120})
+    serial_manual = body.get("serial")
+    st, body = lease_notify("scanner.lab.test", "10.30.0.77", 1, future + 60)
+    check("valid lease on manual record records revision only", st == 200
+          and body.get("action") == "revision_only" and body.get("published") is False,
+          f"got {st} {body}")
+    entry = lease_entries().get("scanner.lab.test", {})
+    check("manual record untouched", master_record("scanner.lab.test")["ip"] == "10.30.0.5"
+          and master_record("scanner.lab.test")["source"] == "manual", json.dumps(entry))
+    check("manual record revision advanced", entry.get("revision") == 1, json.dumps(entry))
+    st, body = lease_notify("scanner.lab.test", "10.30.0.78", 1, future + 60)
+    check("duplicate ignored even for manual record", body.get("accepted") is False, f"got {st} {body}")
+    check("manual write published no extra version", master_serial() == serial_manual)
+    st, body = http("POST", f"{MASTER}/records/bulk", {"records": [
+        {"name": "bulk1.lab.test", "ip": "10.40.0.1"},
+        {"name": "bulk2.lab.test", "ip": "10.40.0.2"},
+    ]})
+    check("bulk publish accepted", st == 200, f"got {st} {body}")
+    st, body = lease_notify("bulk1.lab.test", "10.40.0.99", 1, future + 60)
+    check("bulk-replaced record also manual", body.get("action") == "revision_only"
+          and master_record("bulk1.lab.test")["ip"] == "10.40.0.1", f"got {st} {body}")
+    # Let the manual-record lease expire, then clean: it must stay.
+    st, body = lease_notify("bulk2.lab.test", "10.40.0.99", 1, time.time() + 1.0)
+    time.sleep(1.1)
+    st, body = http("POST", f"{MASTER}/leases/cleanup")
+    check("cleanup never removes manual records", master_record("bulk2.lab.test") is not None,
+          f"cleanup said {body}")
+    check("manual revisions still recorded", lease_entries().get("bulk2.lab.test", {}).get("revision") == 1)
+
+    print("\n== 16. failed write keeps the old state ==")
+    st, body = lease_notify("failme.lab.test", "10.50.0.1", 1, future + 60)
+    before_serial = body.get("serial")
+    st, body = http("POST", f"{MASTER}/debug/lease/fail-next-write")
+    check("fault injected", st == 200 and body.get("armed") == 1, f"got {st} {body}")
+    st, body = lease_notify("failme.lab.test", "10.50.0.55", 2, future + 120)
+    check("failing write -> 500", st == 500, f"got {st} {body}")
+    entry = lease_entries().get("failme.lab.test", {})
+    check("records, lease revision and serial unchanged after failure",
+          master_record("failme.lab.test")["ip"] == "10.50.0.1"
+          and entry.get("revision") == 1 and entry.get("ip") == "10.50.0.1"
+          and master_serial() == before_serial, json.dumps(entry))
+    st, body = lease_notify("failme.lab.test", "10.50.0.55", 2, future + 120)
+    check("retry after failure succeeds", st == 200 and body.get("published") is True
+          and master_record("failme.lab.test")["ip"] == "10.50.0.55", f"got {st} {body}")
+
+    print("\n== 17. restart cleans leases that expired while down ==")
+    st, body = lease_notify("shutdown.lab.test", "10.60.0.1", 1, time.time() + 1.0)
+    check("shutdown lease registered", st == 200 and body.get("published") is True, f"got {st} {body}")
+    master.stop()
+    time.sleep(1.2)  # lease expires while the master is down
+    master.start()
+    assert wait_http(f"{MASTER}/zone/serial", master), "master did not restart"
+    check("expired-while-down lease removed on startup", master_record("shutdown.lab.test") is None)
+    st, body = http("POST", f"{SLAVE}/sync", {})
+    r = dns_query("shutdown.lab.test", dnsproto.QTYPE_A, SLAVE_DNS_PORT)
+    check("slave sees the cleanup", r["rcode"] == dnsproto.RCODE_NXDOMAIN, json.dumps(r))
+
+    print("\n== 18. /docs exposes lease endpoints ==")
+    st, spec = http("GET", f"{MASTER}/openapi.json")
+    paths = spec.get("paths", {})
+    check("openapi has lease endpoints", st == 200
+          and "/leases/notify" in paths and "/leases/cleanup" in paths
+          and "/leases" in paths, f"missing in {sorted(paths)}")
+    st, _ = http("GET", f"{MASTER}/docs")
+    check("master /docs reachable", st == 200)
+
+    print("\n== 19. concurrent renewal vs cleanup ==")
+    failures = []
+    for i in range(8):
+        name = f"race{i}.lab.test"
+        ip = f"10.70.0.{i + 1}"
+        expires = time.time() + 0.6
+        st, body = lease_notify(name, ip, 1, expires)
+        if st != 200 or not body.get("published"):
+            failures.append(f"{name}: register {st} {body}")
+            continue
+        time.sleep(max(0.0, expires - time.time()) + 0.05)
+        out: dict = {}
+
+        def renew(name=name, ip=ip):
+            out["renew"] = lease_notify(name, ip, 2, time.time() + 3600)
+
+        def cleanup():
+            out["cleanup"] = http("POST", f"{MASTER}/leases/cleanup")
+
+        threads = [threading.Thread(target=renew), threading.Thread(target=cleanup)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if master_record(name) is None:
+            failures.append(f"{name}: record missing after race: {out}")
+        if not (out.get("renew", (None, {}))[1] or {}).get("accepted"):
+            failures.append(f"{name}: renewal not accepted: {out}")
+    check("renewed lease always survives concurrent cleanup", not failures,
+          "; ".join(failures[:3]))
+    check("manual records unaffected by cleanup race",
+          master_record("bulk1.lab.test") is not None)
+
+
+# --------------------------------------------------------------------------
 # test flow
 # --------------------------------------------------------------------------
 
@@ -171,7 +364,8 @@ def main() -> int:
     }
     slave = Node("slave", "dnslab.slave_app:app", SLAVE_PORT, slave_env, tmp)
     master = Node("master", "dnslab.master_app:app", MASTER_PORT,
-                  {"MASTER_DB": os.path.join(tmp, "master.db")}, tmp)
+                  {"MASTER_DB": os.path.join(tmp, "master.db"),
+                   "LEASE_CLEANUP_INTERVAL": "0"}, tmp)
 
     try:
         # ---- 1. slave up, master down: must report unavailable --------------
@@ -364,6 +558,8 @@ def main() -> int:
         check("sync recovers after master returns", st == 200 and body.get("serial") == new_serial, f"got {st} {body}")
         r = dns_query("back.lab.test", dnsproto.QTYPE_A, SLAVE_DNS_PORT)
         check("new record served after recovery", any(a["value"] == "10.7.7.7" for a in r["answers"]), json.dumps(r))
+
+        run_lease_checks(master)
 
     finally:
         slave.stop()

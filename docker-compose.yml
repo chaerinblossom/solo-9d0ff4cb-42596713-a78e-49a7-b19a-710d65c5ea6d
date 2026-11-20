@@ -4,6 +4,8 @@ services:
     command: uvicorn dnslab.master_app:app --host 0.0.0.0 --port 8000
     environment:
       MASTER_DB: /data/master.db
+      LEASE_RECORD_TTL: "30"          # TTL of lease-owned A records
+      LEASE_CLEANUP_INTERVAL: "5"     # seconds between expiry sweeps; 0 disables the timer
     volumes:
       - master-data:/data
     ports:
